@@ -32,6 +32,7 @@ env/
 .vscode/
 
 # Logs and databases
+logs/
 *.log
 *.sqlite3
 
@@ -43,7 +44,7 @@ bms_data_detailed/
 .DS_Store
 
 # Environment variables
-.env
+common.env
 
 # Local config and generated files (do not upload)
 config.yaml

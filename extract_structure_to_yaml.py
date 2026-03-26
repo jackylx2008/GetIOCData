@@ -3,42 +3,85 @@ import re
 import yaml
 import csv
 import io
+import logging
+
+from config_loader import load_extract_config
+from logging_config import setup_logger
+
+
+logger = logging.getLogger(__name__)
+
+
+def normalize_config_path(file_path):
+    """将配置中的路径统一为当前系统风格。"""
+    return os.path.normcase(
+        os.path.normpath(file_path.replace("/", os.sep).replace("\\", os.sep))
+    )
 
 
 def extract_detailed_structure():
-    # --- 🛠 配置区域 (请根据你的 SQL 文件实际内容修改这里) ---
-    input_directory = "script_file"
-    output_filename = "sensors_detailed.yaml"
+    config = load_extract_config()
+    sensor_source = config["sensor_source"]
+    input_directory = config.get("sql_directory") or config["input_directory"]
+    output_filename = config["output_filename"]
+    sql_file_extensions = {
+        ext.lower() if ext.startswith(".") else f".{ext.lower()}"
+        for ext in config.get("sql_file_extensions", [".sql", ".txt"])
+    }
+    selected_sql_files = config.get("sql_files", [])
+    selected_sql_files_normalized = {
+        normalize_config_path(file_path) for file_path in selected_sql_files
+    }
+    selected_sql_basenames = {
+        os.path.basename(file_path) for file_path in selected_sql_files_normalized
+    }
 
-    # 假设 SQL 语句结构: VALUES (device_id, 'device_name', probe_id, 'probe_name', ...)
-    # 请根据实际 SQL 中值的顺序修改下面的索引数字 (从 0 开始计数)
-    # 例如：如果第一列是 device_id，填 0；如果是第二列，填 1
-    IDX_DEVICE_ID = 0
-    IDX_DEVICE_CAPTION = 1
-    IDX_PROBE_ID = 2
-    IDX_PROBE_CAPTION = 3
-    # -------------------------------------------------------
+    IDX_DEVICE_ID = config["idx_device_id"]
+    IDX_DEVICE_CAPTION = config["idx_device_caption"]
+    IDX_PROBE_ID = config["idx_probe_id"]
+    IDX_PROBE_CAPTION = config["idx_probe_caption"]
+
+    if sensor_source != "sql_files":
+        raise ValueError(
+            f"错误: 当前仅支持从 SQL 文件提取传感器信息，收到配置: {sensor_source}"
+        )
 
     # 数据存储结构: { device_id: { caption: "xxx", probes: [ {id: xxx, caption: "xxx"} ] } }
     devices_map = {}
 
     # 正则: 匹配 INSERT INTO ... VALUES (...) 中的括号内容
     # 解释: 寻找 VALUES 后面括号里的内容
-    values_pattern = re.compile(r"VALUES\s*\((.*?)\);", re.IGNORECASE | re.DOTALL)
     # 如果是一条语句插入多行 (VALUES (...), (...))，逻辑稍微复杂，这里假设标准单行或利用 csv 处理
 
-    print(f"📂 正在扫描 '{input_directory}' 解析结构关系...")
+    if selected_sql_files:
+        logger.info(
+            f"正在扫描 '{input_directory}' 中指定的 SQL 文件解析结构关系: {selected_sql_files}"
+        )
+    else:
+        logger.info("正在扫描 '%s' 解析结构关系...", input_directory)
 
     file_count = 0
+    matched_files = set()
     if not os.path.exists(input_directory):
-        print(f"❌ 错误: 找不到文件夹 '{input_directory}'")
+        logger.error("错误: 找不到文件夹 '%s'", input_directory)
         return
 
     for root, dirs, files in os.walk(input_directory):
         for file in files:
-            if file.endswith(".sql") or file.endswith(".txt"):
-                file_count += 1
+            if os.path.splitext(file)[1].lower() in sql_file_extensions:
                 file_path = os.path.join(root, file)
+                relative_path = os.path.normcase(
+                    os.path.normpath(os.path.relpath(file_path, input_directory))
+                )
+
+                if selected_sql_files and (
+                    relative_path not in selected_sql_files_normalized
+                    and file not in selected_sql_basenames
+                ):
+                    continue
+
+                file_count += 1
+                matched_files.add(relative_path)
 
                 try:
                     with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -92,8 +135,11 @@ def extract_detailed_structure():
                                     devices_map[d_id] = {
                                         "id": d_id,
                                         "caption": d_cap,
+                                        "source_sql_file": relative_path,
                                         "probes": [],
                                     }
+                                elif not devices_map[d_id].get("source_sql_file"):
+                                    devices_map[d_id]["source_sql_file"] = relative_path
 
                                 # 添加传感器 (去重检查)
                                 existing_probes = {
@@ -101,7 +147,11 @@ def extract_detailed_structure():
                                 }
                                 if p_id not in existing_probes:
                                     devices_map[d_id]["probes"].append(
-                                        {"id": p_id, "caption": p_cap}
+                                        {
+                                            "id": p_id,
+                                            "caption": p_cap,
+                                            "source_sql_file": relative_path,
+                                        }
                                     )
 
                             except Exception:
@@ -109,7 +159,23 @@ def extract_detailed_structure():
                                 continue
 
                 except Exception as e:
-                    print(f"⚠️ 读取文件 {file} 失败: {e}")
+                    logger.warning("读取文件 %s 失败: %s", file, e)
+
+    if selected_sql_files and not matched_files:
+        logger.error("错误: 未匹配到任何指定的 SQL 文件。")
+        return
+
+    if selected_sql_files:
+        matched_basenames = {os.path.basename(path) for path in matched_files}
+        unmatched_files = [
+            file_path
+            for file_path in selected_sql_files
+            if normalize_config_path(file_path) not in matched_files
+            and os.path.basename(normalize_config_path(file_path))
+            not in matched_basenames
+        ]
+        if unmatched_files:
+            logger.warning("以下 SQL 文件未匹配到: %s", unmatched_files)
 
     # 转换为列表以便写入 YAML
     final_list = list(devices_map.values())
@@ -118,7 +184,11 @@ def extract_detailed_structure():
     total_devices = len(final_list)
     total_probes = sum(len(d["probes"]) for d in final_list)
 
-    print(f"\n📊 解析完成: 找到 {total_devices} 个设备，包含 {total_probes} 个传感器。")
+    logger.info(
+        "解析完成: 找到 %s 个设备，包含 %s 个传感器。",
+        total_devices,
+        total_probes,
+    )
 
     # 写入 YAML
     yaml_data = {"devices": final_list}
@@ -129,9 +199,14 @@ def extract_detailed_structure():
             yaml_data, f, default_flow_style=False, sort_keys=False, allow_unicode=True
         )
 
-    print(f"✅ 配置文件已生成: {output_filename}")
-    print("   (请打开文件检查 generated format 是否正确)")
+    logger.info("配置文件已生成: %s", output_filename)
+    logger.info("请打开文件检查 generated format 是否正确")
 
 
 if __name__ == "__main__":
-    extract_detailed_structure()
+    setup_logger(log_level=logging.INFO)
+    try:
+        extract_detailed_structure()
+    except Exception:
+        logger.exception("生成 sensors_detailed.yaml 时发生未处理异常")
+        raise
